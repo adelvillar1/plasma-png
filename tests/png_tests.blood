@@ -1,0 +1,238 @@
+/// Fixture-driven tests for the pure PNG decoder.
+namespace png
+
+/// Expected RGBA8 hex for the 4x4 RGB pattern (same pixels for every filter).
+const RGB_4X4_HEX: str = "050b17ff241224ff431931ff62203eff164034ff354741ff544e4eff73555bff277551ff467c5eff65836bff848a78ff38aa6eff57b17bff76b888ff95bf95ff"
+
+/// Expected RGBA8 hex for the 4x4 RGBA pattern with alpha variation.
+const RGBA_4X4_HEX: str = "050b1728241224314319313a62203e431640343d35474146544e4e4f73555b5827755152467c5e5b65836b64848a786d38aa6e6757b17b7076b8887995bf9582"
+
+/// Read one committed fixture from the repo (tests only; the codec takes bytes).
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("tests/fixtures/${name}")?
+}
+
+test "rgb filter 0 exact RGBA" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("rgb-filter0.png")?)?
+        assert img.w == 4 && img.h == 4
+        assert img.rgba.len() == 64
+        assert std.enc.hex_str(img.rgba) == RGB_4X4_HEX
+    }
+}
+
+test "rgb filter 1 (Sub) exact RGBA" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("rgb-filter1.png")?)?
+        assert std.enc.hex_str(img.rgba) == RGB_4X4_HEX
+    }
+}
+
+test "rgb filter 2 (Up) exact RGBA" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("rgb-filter2.png")?)?
+        assert std.enc.hex_str(img.rgba) == RGB_4X4_HEX
+    }
+}
+
+test "rgb filter 3 (Average) exact RGBA" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("rgb-filter3.png")?)?
+        assert std.enc.hex_str(img.rgba) == RGB_4X4_HEX
+    }
+}
+
+test "rgb filter 4 (Paeth) exact RGBA" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("rgb-filter4.png")?)?
+        assert std.enc.hex_str(img.rgba) == RGB_4X4_HEX
+    }
+}
+
+test "rgba filter 4 exact RGBA passthrough" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("rgba-filter4.png")?)?
+        assert img.w == 4 && img.h == 4
+        assert std.enc.hex_str(img.rgba) == RGBA_4X4_HEX
+    }
+}
+
+test "rgb 8x8 rows cycling filters 0-4" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("rgb-filters-8x8.png")?)?
+        assert img.w == 8 && img.h == 8
+        assert img.rgba.len() == 256
+        assert std.hash.fnv1a(img.rgba) == 0x1325c0bf68d072e5
+        assert img.pixel(0, 0)? == [5, 11, 23, 255]
+        assert img.pixel(7, 7)? == [85, 175, 61, 255]
+    }
+}
+
+test "rgba 8x8 rows cycling filters 0-4" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("rgba-filters-8x8.png")?)?
+        assert img.w == 8 && img.h == 8
+        assert std.hash.fnv1a(img.rgba) == 0x606f75ca49464f85
+        assert img.pixel(0, 0)? == [5, 11, 23, 40]
+        assert img.pixel(7, 7)? == [85, 175, 61, 250]
+    }
+}
+
+test "browser-day real PNG fixture" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("browser-day.png")?)?
+        assert img.w == 1280 && img.h == 800
+        assert img.rgba.len() == 4_096_000
+        assert std.hash.fnv1a(img.rgba) == 0x31a2eabe4bd85713
+        assert img.pixel(0, 0)? == [155, 183, 209, 255]
+        assert img.pixel(1279, 799)? == [114, 123, 107, 255]
+    }
+}
+
+test "native-day real PNG fixture" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("native-day.png")?)?
+        assert img.w == 1280 && img.h == 800
+        assert img.rgba.len() == 4_096_000
+        assert std.hash.fnv1a(img.rgba) == 0x3f90a35a7903cfce
+        assert img.pixel(0, 0)? == [155, 183, 209, 255]
+        assert img.pixel(1279, 799)? == [110, 119, 103, 255]
+    }
+}
+
+test "pixel helper reads interior and rejects out of bounds" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("rgb-filters-8x8.png")?)?
+        assert img.pixel(3, 5)? == [183, 41, 207, 255]
+        let rx = try img.pixel(8, 0)
+        assert rx is .Err(e) && e is .OutOfBounds { x, y } && x == 8 && y == 0
+        let ry = try img.pixel(0, 8)
+        assert ry is .Err(e) && e is .OutOfBounds { x, y } && x == 0 && y == 8
+    }
+}
+
+test "empty and non-signature inputs fail BadSignature" {
+    let r0 = try decode(b"")
+    assert r0 is .Err(e) && e is .BadSignature
+    let r1 = try decode(b"not a png")
+    assert r1 is .Err(e) && e is .BadSignature
+}
+
+test "signature only fails MissingIhdr" {
+    let r = try decode(b"\x89PNG\r\n\x1a\n")
+    assert r is .Err(e) && e is .MissingIhdr
+}
+
+test "truncated chunk fixture fails Truncated" {
+    provide { std.sys.Host } {
+        let bytes = fixture("truncated.png")?
+        let r = try decode(bytes)
+        assert r is .Err(e) && e is .Truncated { .. }
+    }
+}
+
+test "truncated real fixture slice fails Truncated" {
+    provide { std.sys.Host } {
+        let bytes = fixture("browser-day.png")?
+        let r = try decode(bytes[0..20])
+        assert r is .Err(e) && e is .Truncated { .. }
+    }
+}
+
+test "corrupt chunk CRC fails BadCrc" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("bad-crc.png")?)
+        assert r is .Err(e) && e is .BadCrc { .. }
+    }
+}
+
+test "corrupt zlib stream fails BadDeflate" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("bad-zlib.png")?)
+        assert r is .Err(e) && e is .BadDeflate
+    }
+}
+
+test "corrupt Adler-32 trailer fails BadDeflate" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("bad-adler.png")?)
+        assert r is .Err(e) && e is .BadDeflate
+    }
+}
+
+test "filter byte outside 0-4 fails BadFilter" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("bad-filter.png")?)
+        assert r is .Err(e) && e is .BadFilter { filter } && filter == 9
+    }
+}
+
+test "raw scanline size mismatch fails BadRawSize" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("bad-rawsize.png")?)
+        assert r is .Err(e) && e is .BadRawSize { got, want } && got == 39 && want == 52
+    }
+}
+
+test "missing IEND fails MissingIend" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("missing-iend.png")?)
+        assert r is .Err(e) && e is .MissingIend
+    }
+}
+
+test "missing IDAT payload fails MissingIdat" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("missing-idat.png")?)
+        assert r is .Err(e) && e is .MissingIdat
+    }
+}
+
+test "oversized dimensions fail TooLarge" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("too-large.png")?)
+        assert r is .Err(e) && e is .TooLarge
+    }
+}
+
+test "16-bit depth fails UnsupportedBitDepth" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("unsupported-16bit.png")?)
+        assert r is .Err(e) && e is .UnsupportedBitDepth { depth } && depth == 16
+    }
+}
+
+test "interlaced PNG fails Interlaced" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("unsupported-interlaced.png")?)
+        assert r is .Err(e) && e is .Interlaced
+    }
+}
+
+test "greyscale fails UnsupportedColorType" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("unsupported-grey.png")?)
+        assert r is .Err(e) && e is .UnsupportedColorType { color_type } && color_type == 0
+    }
+}
+
+test "palette colour type fails UnsupportedColorType" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("unsupported-palette.png")?)
+        assert r is .Err(e) && e is .UnsupportedColorType { color_type } && color_type == 3
+    }
+}
+
+test "PLTE in truecolour fails UnsupportedChunk" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("unsupported-plte-rgb.png")?)
+        assert r is .Err(e) && e is .UnsupportedChunk { tag } && tag == 0x504C5445
+    }
+}
+
+test "tRNS in truecolour fails UnsupportedChunk" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("unsupported-trns.png")?)
+        assert r is .Err(e) && e is .UnsupportedChunk { tag } && tag == 0x74524E53
+    }
+}

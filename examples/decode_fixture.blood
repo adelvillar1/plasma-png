@@ -1,0 +1,20 @@
+/// Decode a committed PNG fixture and print its dimensions, checksum, and one pixel.
+namespace png
+
+fn main() -> u8 {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("tests/fixtures/browser-day.png") ?? {
+            std.sys.Stdio.eprintln("cannot read tests/fixtures/browser-day.png")
+            return 1
+        }
+        let img = decode(bytes) ?? {
+            std.sys.Stdio.eprintln("decode failed")
+            return 1
+        }
+        let p = img.pixel(0, 0) ?? [0, 0, 0, 0]
+        let hash = std.hash.fnv1a(img.rgba)
+        let line = "decoded ${img.w}x${img.h} rgba=${img.rgba.len()}B fnv1a=$hash pixel(0,0)=${p[0]},${p[1]},${p[2]},${p[3]}\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(line)) ?? return 2
+        0
+    }
+}
