@@ -1,4 +1,5 @@
-/// Pure PNG byte decoder: 8-bit RGB/RGBA, non-interlaced, filters 0-4.
+/// Pure PNG byte decoder: 8-bit RGB/RGBA, palette, greyscale (1/2/4/8-bit),
+/// grey+alpha, and tRNS transparency keys, non-interlaced, filters 0-4.
 ///
 /// `decode(bytes)` takes a complete PNG file as bytes and returns RGBA8 pixels.
 /// No filesystem, services, or dependencies are used.
@@ -16,13 +17,13 @@ const TAG_IDAT: u32 = 0x49444154
 /// Chunk type tag for IEND ("IEND").
 const TAG_IEND: u32 = 0x49454E44
 
-/// Chunk type tag for PLTE ("PLTE"), refused for the supported subset.
+/// Chunk type tag for PLTE ("PLTE"), palette RGB triples.
 const TAG_PLTE: u32 = 0x504C5445
 
-/// Chunk type tag for tRNS ("tRNS"), refused because it changes alpha.
+/// Chunk type tag for tRNS ("tRNS"), transparency keys and palette alphas.
 const TAG_TRNS: u32 = 0x74524E53
 
-/// Hard ceiling on the decoded raw scanline buffer (256 MiB).
+/// Hard ceiling on the decoded raw scanline buffer and RGBA8 output (256 MiB).
 const MAX_RAW_BYTES: u64 = 268_435_456
 
 /// Initial allocation hint passed to the deflate decoder (4 MiB).
@@ -50,9 +51,10 @@ pub enum Error {
     BadCrc { at: u64 }
     /// IHDR is missing, duplicated, or not 13 bytes long.
     BadIhdr { len: u32 }
-    /// Bit depth is not 8 (16-bit and sub-byte depths are unsupported).
+    /// Bit depth is not supported for the colour type (16-bit is always
+    /// refused; sub-byte depths are accepted only for colour types 0 and 3).
     UnsupportedBitDepth { depth: u8 }
-    /// Colour type is not 2 (RGB) or 6 (RGBA); palette and grey are unsupported.
+    /// Colour type is not 0, 2, 3, 4, or 6.
     UnsupportedColorType { color_type: u8 }
     /// Compression method field is not 0 (deflate).
     UnsupportedCompression { method: u8 }
@@ -60,8 +62,25 @@ pub enum Error {
     UnsupportedFilterMethod { method: u8 }
     /// Adam7 interlacing is not supported.
     Interlaced
-    /// A critical chunk (PLTE, tRNS, or an unknown critical chunk) is unsupported.
+    /// An unknown critical chunk (uppercase first letter) is unsupported.
     UnsupportedChunk { tag: u32 }
+    /// PLTE or tRNS appeared more than once.
+    DuplicateChunk { tag: u32 }
+    /// Colour type 3 has no PLTE chunk.
+    MissingPlte
+    /// PLTE length is 0, exceeds 768 bytes, or is not divisible by 3.
+    BadPlteLen { len: u32 }
+    /// tRNS length is wrong for the colour type (2 for grey, 6 for RGB,
+    /// 1..=palette entries for indexed colour).
+    BadTrnsLen { len: u32 }
+    /// A tRNS sample value exceeds the maximum for the image's bit depth.
+    BadTrnsValue { value: u32 }
+    /// tRNS is forbidden for colour types 4 (grey+alpha) and 6 (RGBA).
+    TrnsNotAllowed { color_type: u8 }
+    /// PLTE is forbidden for colour types 0 (grey) and 4 (grey+alpha).
+    PlteNotAllowed { color_type: u8 }
+    /// A palette index sample exceeds the number of PLTE entries.
+    BadPaletteIndex { index: u16 }
     /// No IHDR chunk appeared before the end of the stream.
     MissingIhdr
     /// No IDAT chunk payload was present.
@@ -70,11 +89,11 @@ pub enum Error {
     MissingIend
     /// Width or height is zero.
     InvalidDimensions { w: u32, h: u32 }
-    /// Image dimensions exceed the 256 MiB decoded scanline ceiling.
+    /// Image dimensions exceed the 256 MiB raw or RGBA output ceiling.
     TooLarge
     /// The zlib stream failed to inflate or failed its Adler-32/header checks.
     BadDeflate
-    /// Inflated scanline bytes do not match `h * (1 + w * channels)`.
+    /// Inflated scanline bytes do not match `h * (1 + ceil(w * pixel_bits / 8))`.
     BadRawSize { got: u64, want: u64 }
     /// A scanline filter byte is outside 0-4.
     BadFilter { filter: u8 }
@@ -84,23 +103,28 @@ pub enum Error {
 
 /// Decode a PNG file held in memory into RGBA8 pixels.
 ///
-/// Supports 8-bit truecolour (colour type 2, expanded with alpha 255) and
-/// 8-bit truecolour-with-alpha (colour type 6, copied through), non-interlaced,
-/// filter methods 0-4, with chunk CRC-32 and zlib Adler-32 validation.
+/// Supports non-interlaced PNGs with filter methods 0-4 and chunk CRC-32 +
+/// zlib Adler-32 validation: colour type 0 (greyscale at bit depths 1/2/4/8),
+/// 2 (RGB at depth 8), 3 (indexed palette at depths 1/2/4/8), 4 (grey+alpha
+/// at depth 8), and 6 (RGBA at depth 8). Optional tRNS is honoured for colour
+/// types 0, 2, and 3; PLTE is required for type 3 and ignored for types 2/6.
 pub fn decode(bytes: [u8]) -> Image fails { Error } {
     let chunks = scan(bytes)?
     let hdr = chunks.header
-    let stride = hdr.w * hdr.channels
-    if hdr.h > MAX_RAW_BYTES / (stride + 1) {
+    validate_chunks(hdr, chunks.has_palette, chunks.palette.len(), chunks.has_trns, chunks.trns)?
+    if hdr.h > MAX_RAW_BYTES / (hdr.stride + 1) {
         fail .TooLarge
     }
-    let expected = hdr.h * (stride + 1)
+    let expected = hdr.h * (hdr.stride + 1)
     if expected > MAX_RAW_BYTES {
         fail .TooLarge
     }
+    if hdr.h > (MAX_RAW_BYTES / 4) / hdr.w {
+        fail .TooLarge
+    }
     let raw = inflate(chunks.idat, expected)?
-    let pixels = unfilter(raw, hdr.w, hdr.h, hdr.channels)?
-    let rgba = expand(move pixels, hdr.color_type)
+    let pixels = unfilter(raw, hdr.stride, hdr.bpp, hdr.h)?
+    let rgba = expand(move pixels, hdr, chunks.palette, chunks.trns)?
     Image { w: hdr.w, h: hdr.h, rgba: rgba }
 }
 
@@ -113,19 +137,28 @@ pub fn Image.pixel(img: Image, x: u64, y: u64) -> [u8; 4] fails { Error } {
     [img.rgba[at], img.rgba[at + 1], img.rgba[at + 2], img.rgba[at + 3]]
 }
 
-/// Parsed IHDR fields plus derived channel count.
+/// Parsed IHDR fields plus derived scanline geometry.
+/// `stride` is the packed unfiltered scanline length in bytes;
+/// `bpp` is the PNG filter byte distance (at least 1).
 @derive(Copy, Eq)
 priv struct Header {
     w: u64
     h: u64
-    channels: u64
     color_type: u8
+    bit_depth: u8
+    stride: u64
+    bpp: u64
 }
 
-/// Result of chunk scanning: validated header and concatenated IDAT payloads.
+/// Result of chunk scanning: validated header, concatenated IDAT payloads,
+/// and optional PLTE/tRNS payloads.
 priv struct Chunks {
     header: Header
     idat: Vec<u8>
+    palette: Vec<u8>
+    trns: Vec<u8>
+    has_palette: bool
+    has_trns: bool
 }
 
 /// Read a big-endian u32 at `at`; the caller must have checked bounds.
@@ -137,6 +170,16 @@ priv fn read_be32(d: [u8], at: u64) -> u32 {
     (a << 24) | (b << 16) | (c << 8) | e
 }
 
+/// Read a big-endian u16 sample from `d` into a u32.
+priv fn be16(d: [u8], at: u64) -> u32 {
+    (d[at].to_u32() << 8) | d[at + 1].to_u32()
+}
+
+/// Largest sample value representable at `depth` bits (1, 2, 4, or 8).
+priv fn max_sample(depth: u8) -> u32 {
+    (1u32 << depth.to_u32()) - 1
+}
+
 /// Check the 8-byte PNG signature.
 priv fn signature_ok(d: [u8]) -> bool {
     let ok = true
@@ -146,6 +189,20 @@ priv fn signature_ok(d: [u8]) -> bool {
         }
     }
     ok
+}
+
+/// Bits per pixel for a validated colour type and bit depth.
+priv fn pixel_bits(color_type: u8, depth: u8) -> u64 {
+    let channels: u64 = if color_type == 2 {
+        3
+    } else if color_type == 4 {
+        2
+    } else if color_type == 6 {
+        4
+    } else {
+        1
+    }
+    channels * depth.to_u64()
 }
 
 /// Validate the IHDR payload (13 bytes) and reject unsupported features.
@@ -160,11 +217,18 @@ priv fn parse_ihdr(d: [u8]) -> Header fails { Error } {
     if w32 == 0 || h32 == 0 {
         fail .InvalidDimensions { w: w32, h: h32 }
     }
-    if depth != 8 {
-        fail .UnsupportedBitDepth { depth: depth }
-    }
-    if color_type != 2 && color_type != 6 {
+    let color_ok = color_type == 0 || color_type == 2 || color_type == 3 || color_type == 4 || color_type == 6
+    if !color_ok {
         fail .UnsupportedColorType { color_type: color_type }
+    }
+    let depth_ok = match color_type {
+        0 => depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16,
+        2 => depth == 8 || depth == 16,
+        3 => depth == 1 || depth == 2 || depth == 4 || depth == 8,
+        _ => depth == 8 || depth == 16,
+    }
+    if depth == 16 || !depth_ok {
+        fail .UnsupportedBitDepth { depth: depth }
     }
     if compression != 0 {
         fail .UnsupportedCompression { method: compression }
@@ -175,20 +239,84 @@ priv fn parse_ihdr(d: [u8]) -> Header fails { Error } {
     if interlace != 0 {
         fail .Interlaced
     }
-    let channels: u64 = if color_type == 2 { 3 } else { 4 }
-    Header { w: w32.to_u64(), h: h32.to_u64(), channels: channels, color_type: color_type }
+    let w = w32.to_u64()
+    let h = h32.to_u64()
+    let bits = pixel_bits(color_type, depth)
+    let stride = (w * bits + 7) / 8
+    let bpp: u64 = if bits < 8 { 1 } else { bits / 8 }
+    Header { w: w, h: h, color_type: color_type, bit_depth: depth, stride: stride, bpp: bpp }
 }
 
-/// Scan chunks: signature, length/type/CRC framing, IHDR, IDAT concat, IEND.
+/// Validate PLTE/tRNS presence, lengths, and colour-type rules.
+priv fn validate_chunks(hdr: Header, has_palette: bool, palette_len: u64, has_trns: bool, trns: [u8]) fails { Error } {
+    if hdr.color_type == 3 {
+        if !has_palette {
+            fail .MissingPlte
+        }
+        let entries = palette_len / 3
+        if has_trns && (trns.len() == 0 || trns.len() > entries) {
+            fail .BadTrnsLen { len: trns.len().to_u32() }
+        }
+    } else if hdr.color_type == 0 {
+        if has_palette {
+            fail .PlteNotAllowed { color_type: hdr.color_type }
+        }
+        if has_trns {
+            if trns.len() != 2 {
+                fail .BadTrnsLen { len: trns.len().to_u32() }
+            }
+            let key = be16(trns, 0)
+            if key > max_sample(hdr.bit_depth) {
+                fail .BadTrnsValue { value: key }
+            }
+        }
+    } else if hdr.color_type == 2 {
+        if has_trns {
+            if trns.len() != 6 {
+                fail .BadTrnsLen { len: trns.len().to_u32() }
+            }
+            let r = be16(trns, 0)
+            let g = be16(trns, 2)
+            let b = be16(trns, 4)
+            if r > 255 {
+                fail .BadTrnsValue { value: r }
+            }
+            if g > 255 {
+                fail .BadTrnsValue { value: g }
+            }
+            if b > 255 {
+                fail .BadTrnsValue { value: b }
+            }
+        }
+    } else if hdr.color_type == 4 {
+        if has_palette {
+            fail .PlteNotAllowed { color_type: hdr.color_type }
+        }
+        if has_trns {
+            fail .TrnsNotAllowed { color_type: hdr.color_type }
+        }
+    } else {
+        if has_trns {
+            fail .TrnsNotAllowed { color_type: hdr.color_type }
+        }
+    }
+}
+
+/// Scan chunks: signature, length/type/CRC framing, IHDR, PLTE, tRNS,
+/// IDAT concatenation, IEND.
 priv fn scan(input: [u8]) -> Chunks fails { Error } {
     let total = input.len()
     if total < 8 || !signature_ok(input) {
         fail .BadSignature
     }
-    let header = Header { w: 0, h: 0, channels: 0, color_type: 0 }
+    let header = Header { w: 0, h: 0, color_type: 0, bit_depth: 0, stride: 0, bpp: 0 }
     let seen_ihdr = false
     let seen_iend = false
     let idat = std.bytes.Bytes.new()
+    let palette = Vec.new<u8>()
+    let trns = Vec.new<u8>()
+    let has_palette = false
+    let has_trns = false
     loop (pos: u64 = 8) {
         if pos == total {
             break
@@ -196,7 +324,8 @@ priv fn scan(input: [u8]) -> Chunks fails { Error } {
         if pos + 12 > total {
             fail .Truncated { at: pos }
         }
-        let chunk_len = read_be32(input, pos).to_u64()
+        let chunk_len32 = read_be32(input, pos)
+        let chunk_len = chunk_len32.to_u64()
         let tag = read_be32(input, pos + 4)
         let data_start = pos + 8
         let data_end = data_start + chunk_len
@@ -211,7 +340,7 @@ priv fn scan(input: [u8]) -> Chunks fails { Error } {
         let data = input[data_start .. data_end]
         if tag == TAG_IHDR {
             if seen_ihdr || chunk_len != 13 {
-                fail .BadIhdr { len: chunk_len.to_u32() }
+                fail .BadIhdr { len: chunk_len32 }
             }
             header = parse_ihdr(data)?
             seen_ihdr = true
@@ -220,8 +349,21 @@ priv fn scan(input: [u8]) -> Chunks fails { Error } {
         } else if tag == TAG_IEND {
             seen_iend = true
             break
-        } else if tag == TAG_PLTE || tag == TAG_TRNS {
-            fail .UnsupportedChunk { tag: tag }
+        } else if tag == TAG_PLTE {
+            if has_palette {
+                fail .DuplicateChunk { tag: tag }
+            }
+            if chunk_len == 0 || chunk_len % 3 != 0 || chunk_len > 768 {
+                fail .BadPlteLen { len: chunk_len32 }
+            }
+            palette.push_bytes(data)
+            has_palette = true
+        } else if tag == TAG_TRNS {
+            if has_trns {
+                fail .DuplicateChunk { tag: tag }
+            }
+            trns.push_bytes(data)
+            has_trns = true
         } else {
             let first_byte = (tag >> 24) & 0xFF
             if (first_byte & 0x20) == 0 {
@@ -239,7 +381,14 @@ priv fn scan(input: [u8]) -> Chunks fails { Error } {
     if idat.len() == 0 {
         fail .MissingIdat
     }
-    Chunks { header: header, idat: idat.into_vec() }
+    Chunks {
+        header: header
+        idat: idat.into_vec()
+        palette: palette
+        trns: trns
+        has_palette: has_palette
+        has_trns: has_trns
+    }
 }
 
 /// Inflate the concatenated IDAT zlib stream bounded to the declared raw size.
@@ -276,9 +425,10 @@ priv fn paeth(a: u64, b: u64, c: u64) -> u64 {
     }
 }
 
-/// Undo scanline filters 0-4 over all rows, with `ch` bytes per pixel.
-priv fn unfilter(raw: [u8], w: u64, h: u64, ch: u64) -> Vec<u8> fails { Error } {
-    let stride = w * ch
+/// Undo scanline filters 0-4 over all rows.
+/// `stride` is the packed scanline byte count; `bpp` is the filter distance
+/// (1 for sub-byte depths, ceil(pixel_bits/8) otherwise).
+priv fn unfilter(raw: [u8], stride: u64, bpp: u64, h: u64) -> Vec<u8> fails { Error } {
     let want = h * (stride + 1)
     if raw.len() != want {
         fail .BadRawSize { got: raw.len(), want: want }
@@ -292,9 +442,9 @@ priv fn unfilter(raw: [u8], w: u64, h: u64, ch: u64) -> Vec<u8> fails { Error } 
         }
         for i in 0..stride {
             let x = raw[base + 1 + i].to_u64()
-            let a = if i >= ch { out[y * stride + i - ch].to_u64() } else { 0 }
+            let a = if i >= bpp { out[y * stride + i - bpp].to_u64() } else { 0 }
             let b = if y > 0 { out[(y - 1) * stride + i].to_u64() } else { 0 }
-            let c = if y > 0 && i >= ch { out[(y - 1) * stride + i - ch].to_u64() } else { 0 }
+            let c = if y > 0 && i >= bpp { out[(y - 1) * stride + i - bpp].to_u64() } else { 0 }
             let pred: u64 = match f {
                 0 => 0
                 1 => a
@@ -309,19 +459,102 @@ priv fn unfilter(raw: [u8], w: u64, h: u64, ch: u64) -> Vec<u8> fails { Error } 
     out
 }
 
-/// Expand 8-bit RGB pixels to RGBA (alpha 255); RGBA8 passes through unchanged.
-priv fn expand(move pixels: Vec<u8>, color_type: u8) -> Vec<u8> {
-    if color_type == 6 {
+/// Extract the raw sample for pixel `x` from one packed scanline.
+/// Sub-byte samples are MSB-first within each byte.
+priv fn row_sample(d: [u8], row: u64, x: u64, depth: u8) -> u32 {
+    if depth == 8 {
+        return d[row + x].to_u32()
+    }
+    let d64 = depth.to_u64()
+    let bit = x * d64
+    let byte_at = row + bit / 8
+    let shift = (8 - d64 - (bit % 8)).to_u32()
+    let mask = (1u32 << d64.to_u32()) - 1
+    (d[byte_at].to_u32() >> shift) & mask
+}
+
+/// Scale a raw greyscale sample to 8 bits (0/255, v*85, v*17, or v).
+priv fn scale_grey(v: u32, depth: u8) -> u8 {
+    match depth {
+        1 => if v == 0 { 0 } else { 255 }
+        2 => (v * 85).to_u8()
+        4 => (v * 17).to_u8()
+        _ => v.to_u8()
+    }
+}
+
+/// Expand unfiltered samples to packed RGBA8, applying palette lookups,
+/// greyscale scaling, alpha passthrough, and tRNS transparency keys.
+priv fn expand(move pixels: Vec<u8>, hdr: Header, palette: [u8], trns: [u8]) -> Vec<u8> fails { Error } {
+    let w = hdr.w
+    let h = hdr.h
+    let count = w * h
+    if hdr.color_type == 6 {
         return pixels
     }
-    let out = Vec.with_capacity<u8>((pixels.len() / 3) * 4)
-    let count = pixels.len() / 3
-    for i in 0..count {
-        let at = i * 3
-        out.push(pixels[at])
-        out.push(pixels[at + 1])
-        out.push(pixels[at + 2])
-        out.push(255)
+    let out = Vec.with_capacity<u8>(count * 4)
+    if hdr.color_type == 2 {
+        let has_key = trns.len() == 6
+        let kr = if has_key { be16(trns, 0) } else { 0 }
+        let kg = if has_key { be16(trns, 2) } else { 0 }
+        let kb = if has_key { be16(trns, 4) } else { 0 }
+        for i in 0..count {
+            let at = i * 3
+            let r = pixels[at]
+            let g = pixels[at + 1]
+            let b = pixels[at + 2]
+            let alpha: u8 = if has_key && r.to_u32() == kr && g.to_u32() == kg && b.to_u32() == kb { 0 } else { 255 }
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            out.push(alpha)
+        }
+        return out
+    }
+    if hdr.color_type == 4 {
+        for i in 0..count {
+            let at = i * 2
+            let grey = pixels[at]
+            let alpha = pixels[at + 1]
+            out.push(grey)
+            out.push(grey)
+            out.push(grey)
+            out.push(alpha)
+        }
+        return out
+    }
+    if hdr.color_type == 0 {
+        let has_key = trns.len() == 2
+        let key = if has_key { be16(trns, 0) } else { 0 }
+        for y in 0..h {
+            let row = y * hdr.stride
+            for x in 0..w {
+                let raw_sample = row_sample(pixels, row, x, hdr.bit_depth)
+                let grey = scale_grey(raw_sample, hdr.bit_depth)
+                let alpha: u8 = if has_key && raw_sample == key { 0 } else { 255 }
+                out.push(grey)
+                out.push(grey)
+                out.push(grey)
+                out.push(alpha)
+            }
+        }
+        return out
+    }
+    let entries = palette.len() / 3
+    for y in 0..h {
+        let row = y * hdr.stride
+        for x in 0..w {
+            let idx = row_sample(pixels, row, x, hdr.bit_depth)
+            if idx.to_u64() >= entries {
+                fail .BadPaletteIndex { index: idx.to_u16() }
+            }
+            let p = idx.to_u64() * 3
+            let alpha: u8 = if idx.to_u64() < trns.len() { trns[idx.to_u64()] } else { 255 }
+            out.push(palette[p])
+            out.push(palette[p + 1])
+            out.push(palette[p + 2])
+            out.push(alpha)
+        }
     }
     out
 }

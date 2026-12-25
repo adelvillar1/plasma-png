@@ -209,30 +209,274 @@ test "interlaced PNG fails Interlaced" {
     }
 }
 
-test "greyscale fails UnsupportedColorType" {
+test "palette 1-bit width 5 MSB-first packing exact RGBA" {
     provide { std.sys.Host } {
-        let r = try decode(fixture("unsupported-grey.png")?)
-        assert r is .Err(e) && e is .UnsupportedColorType { color_type } && color_type == 0
+        let img = decode(fixture("palette-1bit.png")?)?;
+        assert img.w == 5 && img.h == 5
+        assert img.rgba.len() == 100
+        assert std.hash.fnv1a(img.rgba) == 0x3acb5091a99f9de0
+        assert img.pixel(0, 0)? == [10, 20, 30, 255]
+        assert img.pixel(1, 0)? == [240, 200, 160, 255]
     }
 }
 
-test "palette colour type fails UnsupportedColorType" {
+test "palette 2-bit width 5 exact RGBA" {
     provide { std.sys.Host } {
-        let r = try decode(fixture("unsupported-palette.png")?)
-        assert r is .Err(e) && e is .UnsupportedColorType { color_type } && color_type == 3
+        let img = decode(fixture("palette-2bit.png")?)?;
+        assert img.rgba.len() == 100
+        assert std.hash.fnv1a(img.rgba) == 0xa3fb19a22a179d48
+        assert img.pixel(1, 0)? == [85, 0, 0, 255]
+        assert img.pixel(2, 0)? == [0, 170, 0, 255]
+        assert img.pixel(3, 0)? == [0, 0, 255, 255]
     }
 }
 
-test "PLTE in truecolour fails UnsupportedChunk" {
+test "palette 4-bit width 5 exact RGBA" {
     provide { std.sys.Host } {
-        let r = try decode(fixture("unsupported-plte-rgb.png")?)
-        assert r is .Err(e) && e is .UnsupportedChunk { tag } && tag == 0x504C5445
+        let img = decode(fixture("palette-4bit.png")?)?;
+        assert img.w == 5 && img.h == 5
+        assert std.hash.fnv1a(img.rgba) == 0xba072109f30ba6ed
+        assert img.pixel(0, 0)? == [16, 32, 48, 255]
+        assert img.pixel(1, 0)? == [224, 64, 80, 255]
+        assert img.pixel(3, 0)? == [112, 128, 240, 255]
+        assert img.pixel(4, 0)? == [16, 32, 48, 255]
     }
 }
 
-test "tRNS in truecolour fails UnsupportedChunk" {
+test "palette 4-bit tRNS alpha lowers entries and defaults rest to 255" {
     provide { std.sys.Host } {
-        let r = try decode(fixture("unsupported-trns.png")?)
-        assert r is .Err(e) && e is .UnsupportedChunk { tag } && tag == 0x74524E53
+        let img = decode(fixture("palette-4bit-trns.png")?)?;
+        assert std.hash.fnv1a(img.rgba) == 0x9da3ac0a983cc775
+        assert img.pixel(0, 0)? == [16, 32, 48, 0]
+        assert img.pixel(1, 0)? == [224, 64, 80, 128]
+        assert img.pixel(2, 0)? == [48, 192, 96, 255]
+        assert img.pixel(3, 0)? == [112, 128, 240, 64]
+        // Entry 6 lies past the 5-byte tRNS: default alpha 255.
+        assert img.pixel(4, 1)? == [170, 85, 17, 255]
+    }
+}
+
+test "palette 8-bit exact RGBA" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("palette-8bit.png")?)?;
+        assert img.w == 5 && img.h == 5
+        assert std.hash.fnv1a(img.rgba) == 0x2f85ca643bb1dd7c
+        assert img.pixel(0, 0)? == [5, 10, 15, 255]
+        assert img.pixel(1, 0)? == [250, 20, 30, 255]
+        assert img.pixel(4, 4)? == [5, 10, 15, 255]
+    }
+}
+
+test "palette 8-bit tRNS full-length alpha per entry" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("palette-8bit-trns.png")?)?;
+        assert std.hash.fnv1a(img.rgba) == 0x5fbe2bc69a5078ed
+        assert img.pixel(0, 0)? == [5, 10, 15, 0]
+        assert img.pixel(1, 0)? == [250, 20, 30, 128]
+        assert img.pixel(3, 0)? == [40, 50, 250, 200]
+        assert img.pixel(0, 1)? == [240, 230, 10, 64]
+    }
+}
+
+test "grey 1-bit width 5 scales 0/255 and packs MSB-first" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("grey-1bit.png")?)?;
+        assert img.rgba.len() == 100
+        assert std.hash.fnv1a(img.rgba) == 0x2ae18f15c22170c9
+        assert img.pixel(0, 0)? == [0, 0, 0, 255]
+        assert img.pixel(1, 0)? == [255, 255, 255, 255]
+        assert img.pixel(2, 0)? == [0, 0, 0, 255]
+    }
+}
+
+test "grey 2-bit scales v*85" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("grey-2bit.png")?)?;
+        assert std.hash.fnv1a(img.rgba) == 0x8060f5f75573c910
+        assert img.pixel(1, 0)? == [85, 85, 85, 255]
+        assert img.pixel(2, 0)? == [170, 170, 170, 255]
+        assert img.pixel(3, 0)? == [255, 255, 255, 255]
+    }
+}
+
+test "grey 4-bit scales v*17" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("grey-4bit.png")?)?;
+        assert std.hash.fnv1a(img.rgba) == 0x6ca6aa079ab23dbe
+        assert img.pixel(1, 0)? == [17, 17, 17, 255]
+        assert img.pixel(3, 0)? == [68, 68, 68, 255]
+        assert img.pixel(4, 0)? == [136, 136, 136, 255]
+    }
+}
+
+test "grey 8-bit exact RGBA" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("grey-8bit.png")?)?;
+        assert std.hash.fnv1a(img.rgba) == 0xdf3badda086c1528
+        assert img.pixel(0, 0)? == [0, 0, 0, 255]
+        assert img.pixel(4, 1)? == [50, 50, 50, 255]
+    }
+}
+
+test "grey 4-bit tRNS key maps matching sample to alpha 0" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("grey-4bit-trns.png")?)?;
+        assert std.hash.fnv1a(img.rgba) == 0x416f642b0b9aa27f
+        assert img.pixel(0, 0)? == [85, 85, 85, 0]
+        assert img.pixel(1, 0)? == [17, 17, 17, 255]
+        assert img.pixel(2, 0)? == [85, 85, 85, 0]
+        assert img.pixel(3, 0)? == [68, 68, 68, 255]
+        assert img.pixel(4, 0)? == [136, 136, 136, 255]
+    }
+}
+
+test "grey 8-bit tRNS key maps matching sample to alpha 0" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("grey-8bit-trns.png")?)?;
+        assert std.hash.fnv1a(img.rgba) == 0x56198c77c41343fe
+        assert img.pixel(0, 0)? == [0, 0, 0, 255]
+        assert img.pixel(1, 0)? == [123, 123, 123, 0]
+        assert img.pixel(2, 0)? == [17, 17, 17, 255]
+        assert img.pixel(4, 0)? == [170, 170, 170, 255]
+    }
+}
+
+test "grey+alpha 8-bit replicates grey and passes alpha" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("grey-alpha-8bit.png")?)?;
+        assert img.w == 5 && img.h == 5
+        assert std.hash.fnv1a(img.rgba) == 0x19a4e3ab96787049
+        assert img.pixel(0, 0)? == [9, 9, 9, 0]
+        assert img.pixel(2, 0)? == [83, 83, 83, 255]
+        assert img.pixel(4, 0)? == [157, 157, 157, 176]
+        assert img.pixel(4, 4)? == [113, 113, 113, 244]
+    }
+}
+
+test "RGB tRNS key makes exact matches transparent only" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("rgb-trns.png")?)?;
+        assert std.hash.fnv1a(img.rgba) == 0x98d0f0305b21de83
+        assert img.pixel(0, 0)? == [18, 52, 86, 0]
+        assert img.pixel(1, 0)? == [36, 18, 36, 255]
+        // Near misses (green+1, blue+1) stay opaque.
+        assert img.pixel(2, 0)? == [18, 53, 86, 255]
+        assert img.pixel(3, 0)? == [18, 52, 87, 255]
+        assert img.pixel(4, 0)? == [18, 52, 86, 0]
+    }
+}
+
+test "PLTE on truecolour is accepted and ignored" {
+    provide { std.sys.Host } {
+        let img = decode(fixture("rgb-with-plte.png")?)?;
+        assert img.w == 5 && img.h == 5
+        assert std.hash.fnv1a(img.rgba) == 0x330655edb89374c3
+        assert img.pixel(0, 0)? == [5, 11, 23, 255]
+        assert img.pixel(4, 4)? == [197, 251, 191, 255]
+    }
+}
+
+test "palette without PLTE fails MissingPlte" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("bad-palette-missing-plte.png")?);
+        assert r is .Err(e) && e is .MissingPlte
+    }
+}
+
+test "PLTE wrong length fails BadPlteLen" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("bad-plte-len.png")?);
+        assert r is .Err(e) && e is .BadPlteLen { len } && len == 4
+    }
+}
+
+test "PLTE on greyscale fails PlteNotAllowed" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("bad-plte-grey.png")?);
+        assert r is .Err(e) && e is .PlteNotAllowed { color_type } && color_type == 0
+    }
+}
+
+test "tRNS forbidden on RGBA fails TrnsNotAllowed" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("bad-trns-rgba.png")?);
+        assert r is .Err(e) && e is .TrnsNotAllowed { color_type } && color_type == 6
+    }
+}
+
+test "tRNS forbidden on grey+alpha fails TrnsNotAllowed" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("bad-trns-grey-alpha.png")?);
+        assert r is .Err(e) && e is .TrnsNotAllowed { color_type } && color_type == 4
+    }
+}
+
+test "RGB tRNS must be 6 bytes" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("bad-trns-rgb-len.png")?);
+        assert r is .Err(e) && e is .BadTrnsLen { len } && len == 4
+    }
+}
+
+test "palette tRNS longer than palette fails BadTrnsLen" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("bad-trns-palette-long.png")?);
+        assert r is .Err(e) && e is .BadTrnsLen { len } && len == 3
+    }
+}
+
+test "palette tRNS empty fails BadTrnsLen" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("bad-trns-palette-empty.png")?);
+        assert r is .Err(e) && e is .BadTrnsLen { len } && len == 0
+    }
+}
+
+test "tRNS sample above bit-depth range fails BadTrnsValue" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("bad-trns-value-grey.png")?);
+        assert r is .Err(e) && e is .BadTrnsValue { value } && value == 2
+    }
+}
+
+test "RGB tRNS high byte must be zero" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("bad-trns-value-rgb.png")?);
+        assert r is .Err(e) && e is .BadTrnsValue { value } && value == 256
+    }
+}
+
+test "palette index beyond PLTE entries fails BadPaletteIndex" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("bad-palette-index.png")?);
+        assert r is .Err(e) && e is .BadPaletteIndex { index } && index == 3
+    }
+}
+
+test "invalid colour type fails UnsupportedColorType" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("unsupported-color-type.png")?);
+        assert r is .Err(e) && e is .UnsupportedColorType { color_type } && color_type == 5
+    }
+}
+
+test "RGB bit depth 4 fails UnsupportedBitDepth" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("unsupported-bitdepth-rgb4.png")?);
+        assert r is .Err(e) && e is .UnsupportedBitDepth { depth } && depth == 4
+    }
+}
+
+test "duplicate PLTE fails DuplicateChunk" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("duplicate-plte.png")?);
+        assert r is .Err(e) && e is .DuplicateChunk { tag } && tag == 0x504C5445
+    }
+}
+
+test "duplicate tRNS fails DuplicateChunk" {
+    provide { std.sys.Host } {
+        let r = try decode(fixture("duplicate-trns.png")?);
+        assert r is .Err(e) && e is .DuplicateChunk { tag } && tag == 0x74524E53
     }
 }
