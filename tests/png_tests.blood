@@ -480,3 +480,306 @@ test "duplicate tRNS fails DuplicateChunk" {
         assert r is .Err(e) && e is .DuplicateChunk { tag } && tag == 0x74524E53
     }
 }
+
+// ---------------------------------------------------------------- encoder
+
+priv fn test_be32(d: [u8], at: u64) -> u32 {
+    (d[at].to_u32() << 24) | (d[at + 1].to_u32() << 16) | (d[at + 2].to_u32() << 8) | d[at + 3].to_u32()
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let ok = true
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn make_image(w: u64, h: u64, bytes: [u8]) -> Image {
+    let rgba = Vec.new<u8>()
+    rgba.push_bytes(bytes)
+    Image { w: w, h: h, rgba: rgba }
+}
+
+priv fn image_from_vec(w: u64, h: u64, rgba: Vec<u8>) -> Image {
+    Image { w: w, h: h, rgba: rgba.clone() }
+}
+
+/// Walk the exact three-chunk layout the encoder emits and verify signature,
+/// IHDR fields, chunk CRCs, IDAT zlib header, and IEND with no trailing bytes.
+priv fn check_structure(d: [u8], want_w: u32, want_h: u32) -> bool {
+    if d.len() < 8 + 25 + 12 + 2 {
+        return false
+    }
+    let sig: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+    for i in 0..8 {
+        if d[i] != sig[i] {
+            return false
+        }
+    }
+    let p: u64 = 8
+    if test_be32(d, p) != 13 || test_be32(d, p + 4) != 0x49484452 {
+        return false
+    }
+    if test_be32(d, p + 8 + 13) != std.hash.crc32(d[p + 4 .. p + 8 + 13]) {
+        return false
+    }
+    let ds = p + 8
+    if test_be32(d, ds) != want_w || test_be32(d, ds + 4) != want_h {
+        return false
+    }
+    if d[ds + 8] != 8 || d[ds + 9] != 6 || d[ds + 10] != 0 || d[ds + 11] != 0 || d[ds + 12] != 0 {
+        return false
+    }
+    let idat_at = p + 12 + 13
+    let idat_len = test_be32(d, idat_at).to_u64()
+    if idat_len == 0 || test_be32(d, idat_at + 4) != 0x49444154 {
+        return false
+    }
+    let idat_data = idat_at + 8
+    let idat_end = idat_data + idat_len
+    if idat_end + 4 > d.len() {
+        return false
+    }
+    if test_be32(d, idat_end) != std.hash.crc32(d[idat_at + 4 .. idat_end]) {
+        return false
+    }
+    // zlib header: CMF 0x78 (deflate, 32K window) and (CMF*256+FLG) % 31 == 0.
+    if d[idat_data] != 0x78 {
+        return false
+    }
+    let flg = d[idat_data + 1]
+    if (d[idat_data].to_u32() * 256 + flg.to_u32()) % 31 != 0 {
+        return false
+    }
+    let iend_at = idat_end + 4
+    if iend_at + 12 != d.len() {
+        return false
+    }
+    if test_be32(d, iend_at) != 0 || test_be32(d, iend_at + 4) != 0x49454E44 {
+        return false
+    }
+    if test_be32(d, iend_at + 8) != std.hash.crc32(b"IEND") {
+        return false
+    }
+    if test_be32(d, iend_at + 8) != 0xAE426082 {
+        return false
+    }
+    true
+}
+
+test "encode 1x1 structure and round-trip" {
+    let img = make_image(1, 1, [10, 20, 30, 40])
+    let out = encode(img)
+    assert check_structure(out, 1, 1)
+    let back = decode(out)?
+    assert back.w == 1 && back.h == 1 && back.rgba.len() == 4
+    assert std.enc.hex_str(back.rgba) == "0a141e28"
+}
+
+test "encode 16x16 gradient round-trip exact" {
+    let rgba = Vec.with_capacity<u8>(16 * 16 * 4)
+    for y in 0..16 {
+        for x in 0..16 {
+            rgba.push((x * 16).to_u8())
+            rgba.push((y * 16).to_u8())
+            rgba.push(((x + y) * 8).to_u8())
+            rgba.push(255)
+        }
+    }
+    let img = image_from_vec(16, 16, rgba)
+    let out = encode(img)
+    assert check_structure(out, 16, 16)
+    let back = decode(out)?
+    assert back.w == 16 && back.h == 16
+    assert bytes_eq(back.rgba, img.rgba)
+}
+
+test "encode 3x5 odd dimensions round-trip" {
+    let rgba = Vec.with_capacity<u8>(3 * 5 * 4)
+    for i in 0..15 {
+        rgba.push((i * 17).to_u8())
+        rgba.push((255 - i * 13).to_u8())
+        rgba.push((i * 7 + 3).to_u8())
+        rgba.push(255)
+    }
+    let img = image_from_vec(3, 5, rgba)
+    let out = encode(img)
+    assert check_structure(out, 3, 5)
+    let back = decode(out)?
+    assert back.w == 3 && back.h == 5 && bytes_eq(back.rgba, img.rgba)
+    let thin = image_from_vec(5, 3, img.rgba)
+    let back2 = decode(encode(thin))?
+    assert back2.w == 5 && back2.h == 3 && bytes_eq(back2.rgba, thin.rgba)
+}
+
+test "encode alpha variations 0, 64, 128, 255 round-trip" {
+    let img = make_image(4, 1, [
+        9, 8, 7, 0,
+        200, 100, 50, 64,
+        1, 2, 3, 128,
+        250, 251, 252, 255
+    ])
+    let out = encode(img)
+    assert check_structure(out, 4, 1)
+    let back = decode(out)?
+    assert back.pixel(0, 0)? == [9, 8, 7, 0]
+    assert back.pixel(1, 0)? == [200, 100, 50, 64]
+    assert back.pixel(2, 0)? == [1, 2, 3, 128]
+    assert back.pixel(3, 0)? == [250, 251, 252, 255]
+}
+
+test "encode is deterministic for identical images" {
+    let a = make_image(2, 2, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    let b = make_image(2, 2, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    let e1 = encode(a)
+    let e2 = encode(b)
+    let e3 = encode(a)
+    assert e1.len() == e2.len() && e1.len() == e3.len()
+    assert bytes_eq(e1, e2) && bytes_eq(e1, e3)
+    assert std.hash.fnv1a(e1) == std.hash.fnv1a(e2)
+}
+
+test "encode chunk CRCs and zlib trailer validate independently" {
+    let out = encode(make_image(2, 1, [1, 2, 3, 4, 5, 6, 7, 8]))
+    let ihdr_crc = test_be32(out, 8 + 8 + 13)
+    assert ihdr_crc == std.hash.crc32(out[12 .. 8 + 8 + 13])
+    let idat_at = 8 + 12 + 13
+    let idat_len = test_be32(out, idat_at).to_u64()
+    let idat_end = idat_at + 8 + idat_len
+    assert test_be32(out, idat_end) == std.hash.crc32(out[idat_at + 4 .. idat_end])
+    let iend_at = idat_end + 4
+    assert test_be32(out, iend_at + 8) == 0xAE426082
+    assert test_be32(out, iend_at + 4) == 0x49454E44
+    // Flipping an IHDR payload byte must break the stored CRC check.
+    let bad = out.clone()
+    bad[16] = bad[16] ^ 1
+    assert !check_structure(bad, 2, 1)
+}
+
+test "encode 64x64 deterministic pattern round-trip" {
+    let rgba = Vec.with_capacity<u8>(64 * 64 * 4)
+    for y in 0..64 {
+        for x in 0..64 {
+            rgba.push(((x * 37 + y * 11) & 255).to_u8())
+            rgba.push(((x * 13 + y * 29 + 7) & 255).to_u8())
+            rgba.push(((x ^ y) * 3 & 255).to_u8())
+            rgba.push(if (x + y) % 5 == 0 { 128 } else { 255 })
+        }
+    }
+    let img = image_from_vec(64, 64, rgba)
+    let e1 = encode(img)
+    let e2 = encode(img)
+    assert check_structure(e1, 64, 64)
+    assert bytes_eq(e1, e2)
+    let back = decode(e1)?
+    assert back.w == 64 && back.h == 64 && bytes_eq(back.rgba, img.rgba)
+}
+
+test "encode round-trips existing RGB 8x8 filter fixture" {
+    provide { std.sys.Host } {
+        let orig = decode(fixture("rgb-filters-8x8.png")?)?
+        let out = encode(orig)
+        assert check_structure(out, 8, 8)
+        let back = decode(out)?
+        assert back.w == 8 && back.h == 8 && bytes_eq(back.rgba, orig.rgba)
+        assert std.hash.fnv1a(back.rgba) == 0x1325c0bf68d072e5
+    }
+}
+
+test "encode round-trips existing RGBA filter fixture" {
+    provide { std.sys.Host } {
+        let orig = decode(fixture("rgba-filter4.png")?)?
+        let out = encode(orig)
+        assert check_structure(out, 4, 4)
+        let back = decode(out)?
+        assert bytes_eq(back.rgba, orig.rgba)
+        assert std.enc.hex_str(back.rgba) == RGBA_4X4_HEX
+        assert std.hash.fnv1a(back.rgba) == std.hash.fnv1a(orig.rgba)
+    }
+}
+
+test "encode round-trips palette, tRNS, greyscale and grey+alpha fixtures" {
+    provide { std.sys.Host } {
+        let p = decode(fixture("palette-4bit-trns.png")?)?
+        let pb = decode(encode(p))?
+        assert pb.w == 5 && pb.h == 5 && bytes_eq(pb.rgba, p.rgba)
+        let g = decode(fixture("grey-4bit-trns.png")?)?
+        let gb = decode(encode(g))?
+        assert bytes_eq(gb.rgba, g.rgba)
+        let ga = decode(fixture("grey-alpha-8bit.png")?)?
+        let gab = decode(encode(ga))?
+        assert bytes_eq(gab.rgba, ga.rgba)
+        let rgb = decode(fixture("rgb-trns.png")?)?
+        let rgbb = decode(encode(rgb))?
+        assert bytes_eq(rgbb.rgba, rgb.rgba)
+    }
+}
+
+test "encode large 1280x800 real fixture round-trips with same hash" {
+    provide { std.sys.Host } {
+        let orig = decode(fixture("browser-day.png")?)?
+        let out = encode(orig)
+        assert check_structure(out, 1280, 800)
+        let back = decode(out)?
+        assert back.w == 1280 && back.h == 800 && back.rgba.len() == 4_096_000
+        assert std.hash.fnv1a(back.rgba) == 0x31a2eabe4bd85713
+        assert bytes_eq(back.rgba, orig.rgba)
+    }
+}
+
+test "encode empty or invalid dimensions yields valid 1x1 transparent PNG" {
+    let empty = make_image(0, 0, [])
+    let out = encode(empty)
+    assert check_structure(out, 1, 1)
+    let back = decode(out)?
+    assert back.w == 1 && back.h == 1 && back.pixel(0, 0)? == [0, 0, 0, 0]
+    let huge = Image { w: 4_294_967_295, h: 4_294_967_295, rgba: Vec.new<u8>() }
+    let out2 = encode(huge)
+    assert check_structure(out2, 1, 1)
+    assert decode(out2)?.pixel(0, 0)? == [0, 0, 0, 0]
+}
+
+test "encode pads missing pixel bytes with zero and ignores trailing bytes" {
+    let short = make_image(2, 2, [1, 2, 3, 4, 5])
+    let back = decode(encode(short))?
+    assert back.w == 2 && back.h == 2
+    assert back.pixel(0, 0)? == [1, 2, 3, 4]
+    assert back.pixel(1, 0)? == [5, 0, 0, 0]
+    assert back.pixel(1, 1)? == [0, 0, 0, 0]
+    let long = make_image(1, 1, [9, 8, 7, 6, 5, 4, 3, 2])
+    let lb = decode(encode(long))?
+    assert lb.rgba.len() == 4 && std.enc.hex_str(lb.rgba) == "09080706"
+}
+
+test "encode thin 1x1024 and 1024x1 images round-trip" {
+    let tall = Vec.with_capacity<u8>(1 * 1024 * 4)
+    for i in 0..1024 {
+        tall.push((i & 255).to_u8())
+        tall.push(((i * 3) & 255).to_u8())
+        tall.push(200)
+        tall.push(if i % 2 == 0 { 255 } else { 0 })
+    }
+    let ti = image_from_vec(1, 1024, tall)
+    let tout = encode(ti)
+    assert check_structure(tout, 1, 1024)
+    let tb = decode(tout)?
+    assert tb.w == 1 && tb.h == 1024 && bytes_eq(tb.rgba, ti.rgba)
+    let wide = Vec.with_capacity<u8>(1024 * 1 * 4)
+    for i in 0..1024 {
+        wide.push(10)
+        wide.push((i & 255).to_u8())
+        wide.push((255 - (i & 255)).to_u8())
+        wide.push(128)
+    }
+    let wi = image_from_vec(1024, 1, wide)
+    let wout = encode(wi)
+    assert check_structure(wout, 1024, 1)
+    let wb = decode(wout)?
+    assert wb.w == 1024 && wb.h == 1 && bytes_eq(wb.rgba, wi.rgba)
+}

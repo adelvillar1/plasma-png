@@ -1,8 +1,8 @@
 # png
 
-Use when a Blood program has PNG file bytes in memory and needs RGBA8 pixels back — pure, dependency-free, typed failures on unsupported or malformed input.
+Use when a Blood program has PNG file bytes in memory and needs RGBA8 pixels back, or has RGBA8 pixels in memory and needs deterministic PNG bytes out — pure, dependency-free, typed failures on unsupported or malformed input.
 
-**Status:** v0.2.0 (pre-1.0, API may change).
+**Status:** v0.3.0 (pre-1.0, API may change).
 
 ## Contract
 
@@ -48,8 +48,18 @@ pub enum Error {
 }
 
 pub fn decode(bytes: [u8]) -> Image fails { Error }
+pub fn encode(img: Image) -> Vec<u8>
 pub fn Image.pixel(img: Image, x: u64, y: u64) -> [u8; 4] fails { Error }
 ```
+
+### Encoding (`encode`)
+
+`encode(img: Image) -> Vec<u8>` writes a complete, valid PNG file from an RGBA8 `Image`: 8-byte signature, one 13-byte IHDR (bit depth 8, colour type 6 RGBA, compression 0, filter method 0, interlace 0), one IDAT carrying a zlib stream (`std.compress.deflate.deflate_zlib`) over filter-0/None scanlines, and an empty IEND. Every chunk is big-endian framed with a CRC-32 over type+payload (`std.hash.crc32_from`); the IDAT zlib stream carries its own Adler-32 trailer.
+
+- **Deterministic and total:** the same `Image` always produces byte-identical output; `encode` has no `fails`, no `needs`, and never traps.
+- **Round-trip:** `decode(encode(img))` reproduces `img` exactly when `img` is in contract (`w`/`h` in `1..=u32::MAX`, `rgba.len() == w * h * 4`, payload at most 256 MiB).
+- **Out-of-contract values are still total:** zero or >`u32` dimensions, or a pixel count over the 256 MiB ceiling, encode a valid 1x1 fully transparent image; missing pixel bytes are written as 0; trailing extra `rgba` bytes are ignored.
+- **Chunk order:** signature, IHDR, single IDAT, IEND, with no trailing bytes after IEND.
 
 ## Supported formats
 
@@ -91,11 +101,11 @@ Guarantees:
 
 ## Non-goals
 
-No PNG encoding, no streaming/partial decode, no APNG, no 16-bit support, no Adam7, no colour management, no filesystem or image-resizing helpers. Other conversions (resize, channel swizzle, alpha compositing) belong in consumers.
+No streaming/partial decode, no APNG, no 16-bit support, no Adam7, no colour management, no filesystem or image-resizing helpers. The encoder emits only non-interlaced 8-bit RGBA (colour type 6) with filter 0 and a single IDAT — no palette/greyscale/16-bit encoding and no adaptive filter selection (inputs with alpha are preserved verbatim; consumers needing smaller files can re-encode externally). Other conversions (resize, channel swizzle, alpha compositing) belong in consumers.
 
 ## Named second consumer
 
-The skiesabove native terrain renderer (Blood port of `server/terrain.mjs`'s `decodePng`, 8-bit RGB/RGBA non-interlaced) uses `png.decode` for terrain tiles and day-horizon captures, uploading `Image.rgba` directly as RGBA8 texture data. Other Blood tile/icon consumers (e.g. palette and greyscale PNG assets) use the same facade. Any Blood app loading PNG assets or tiles can use the same facade.
+The skiesabove native terrain renderer (Blood port of `server/terrain.mjs`'s `decodePng`, 8-bit RGB/RGBA non-interlaced) uses `png.decode` for terrain tiles and day-horizon captures, uploading `Image.rgba` directly as RGBA8 texture data. The Plasma gpu3d pipeline uses `png.encode` to turn headless GPU render readback (`Image.rgba`) into deterministic PNG evidence bytes. Other Blood tile/icon consumers (e.g. palette and greyscale PNG assets) use the same decode facade. Any Blood app loading PNG assets or writing RGBA8 PNG evidence can use the same facade.
 
 ## Example
 
@@ -116,7 +126,13 @@ fn main() -> u8 {
         }
         let p = img.pixel(0, 0) ?? [0, 0, 0, 0]
         let hash = std.hash.fnv1a(img.rgba)
-        let line = "decoded ${img.w}x${img.h} rgba=${img.rgba.len()}B fnv1a=$hash pixel(0,0)=${p[0]},${p[1]},${p[2]},${p[3]}\n"
+        let encoded = encode(img)
+        let again = decode(encoded) ?? {
+            std.sys.Stdio.eprintln("re-decode failed")
+            return 1
+        }
+        let same = again.w == img.w && again.h == img.h && again.rgba.len() == img.rgba.len() && std.hash.fnv1a(again.rgba) == hash
+        let line = "decoded ${img.w}x${img.h} rgba=${img.rgba.len()}B fnv1a=$hash pixel(0,0)=${p[0]},${p[1]},${p[2]},${p[3]} encoded=${encoded.len()}B roundtrip=$same\n"
         std.sys.Stdio.write_out(std.bytes.of_str(line)) ?? return 2
         0
     }
@@ -127,7 +143,7 @@ Run it with:
 
 ```sh
 blood run png.main
-# decoded 1280x800 rgba=4096000B fnv1a=3576679157122750227 pixel(0,0)=155,183,209,255
+# decoded 1280x800 rgba=4096000B fnv1a=3576679157122750227 pixel(0,0)=155,183,209,255 encoded=130382B roundtrip=true
 ```
 
 ## Testing
@@ -147,6 +163,9 @@ Tests live in `tests/png_tests.blood` and cover:
 - grey+alpha (colour type 4) 8-bit passthrough, and RGB (colour type 2) tRNS keys with near-miss checks;
 - PLTE on truecolour accepted and ignored;
 - `Image.pixel` interior reads and `.OutOfBounds` failures;
-- typed failures for bad signature, signature-only input, truncation, bad CRC, bad zlib, bad Adler-32, bad filter byte, raw-size mismatch, missing IHDR/IDAT/IEND, oversized dimensions, 16-bit depth, unsupported depth/colour-type combinations, interlacing, missing/malformed/forbidden PLTE and tRNS, tRNS value overflow, out-of-range palette index, duplicate PLTE/tRNS, and unknown critical chunks.
+- typed failures for bad signature, signature-only input, truncation, bad CRC, bad zlib, bad Adler-32, bad filter byte, raw-size mismatch, missing IHDR/IDAT/IEND, oversized dimensions, 16-bit depth, unsupported depth/colour-type combinations, interlacing, missing/malformed/forbidden PLTE and tRNS, tRNS value overflow, out-of-range palette index, duplicate PLTE/tRNS, and unknown critical chunks;
+- encoder round-trips: 1x1, 16x16 gradient, 3x5 and 5x3 odd sizes, alpha values 0/64/128/255, deterministic 64x64 pattern, thin 1x1024 and 1024x1 images, and existing RGB/RGBA/palette+tRNS/grey+tRNS/grey+alpha fixtures plus the 1280x800 `browser-day.png` fixture (RGBA bytes and FNV-1a preserved);
+- encoder framing: signature, IHDR dimensions/depth/colour type/compression/filter/interlace fields, IHDR/IDAT/IEND CRC-32 recomputation, IDAT zlib header check, IEND empty payload and `0xAE426082` CRC, no trailing bytes, and corrupted-payload CRC rejection;
+- encoder determinism (two encodes byte-equal), out-of-contract empty/oversized dimensions falling back to a valid 1x1 transparent PNG, and short/long `rgba` padding/ignoring.
 
 Fixtures are committed under `tests/fixtures/`; `tests/fixtures/NOTES.md` records provenance and hashes, `tests/fixtures/expectations.json` carries independent RGBA expectations (full hex for small fixtures), and `scripts/gen_fixtures.py` regenerates the deterministic PNGs and computes expected RGBA values with an independent Python decoder. Tests are the only place that uses `std.sys.Fs` (to read committed fixture bytes through `provide { std.sys.Host }`); the codec itself is `needs`-free.

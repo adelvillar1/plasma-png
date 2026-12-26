@@ -1,4 +1,5 @@
-/// Decode a committed PNG fixture and print its dimensions, checksum, and one pixel.
+/// Decode a committed PNG fixture, round-trip it through encode, and print
+/// dimensions, checksums, one pixel, and the round-trip result.
 namespace png
 
 fn main() -> u8 {
@@ -13,7 +14,13 @@ fn main() -> u8 {
         }
         let p = img.pixel(0, 0) ?? [0, 0, 0, 0]
         let hash = std.hash.fnv1a(img.rgba)
-        let line = "decoded ${img.w}x${img.h} rgba=${img.rgba.len()}B fnv1a=$hash pixel(0,0)=${p[0]},${p[1]},${p[2]},${p[3]}\n"
+        let encoded = encode(img)
+        let again = decode(encoded) ?? {
+            std.sys.Stdio.eprintln("re-decode failed")
+            return 1
+        }
+        let same = again.w == img.w && again.h == img.h && again.rgba.len() == img.rgba.len() && std.hash.fnv1a(again.rgba) == hash
+        let line = "decoded ${img.w}x${img.h} rgba=${img.rgba.len()}B fnv1a=$hash pixel(0,0)=${p[0]},${p[1]},${p[2]},${p[3]} encoded=${encoded.len()}B roundtrip=$same\n"
         std.sys.Stdio.write_out(std.bytes.of_str(line)) ?? return 2
         0
     }

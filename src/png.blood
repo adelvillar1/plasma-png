@@ -128,6 +128,77 @@ pub fn decode(bytes: [u8]) -> Image fails { Error } {
     Image { w: hdr.w, h: hdr.h, rgba: rgba }
 }
 
+/// Encode an RGBA8 `Image` as a complete PNG file (8-bit colour type 6,
+/// non-interlaced, filter 0/None on every row, one IDAT chunk carrying a
+/// zlib stream from `std.compress.deflate.deflate_zlib`). Deterministic: the
+/// same `Image` always yields identical bytes, and `decode(encode(img))`
+/// reproduces `img` when `img` is in contract.
+///
+/// Contract: `w` and `h` are in `1..=u32::MAX` and `rgba.len() == w * h * 4`
+/// with the payload at most 256 MiB (same ceiling as `decode`). Total on
+/// out-of-contract values without trapping: zero/oversized dimensions or an
+/// oversized pixel count encode a 1x1 fully transparent image, and missing
+/// pixel bytes are written as 0 (extra trailing bytes are ignored).
+pub fn encode(img: Image) -> Vec<u8> {
+    let max_dim: u64 = 4_294_967_295
+    if img.w == 0 || img.h == 0 || img.w > max_dim || img.h > max_dim {
+        return encode_rgba(1, 1, b"\x00\x00\x00\x00")
+    }
+    if img.w > (MAX_RAW_BYTES / 4) / img.h {
+        return encode_rgba(1, 1, b"\x00\x00\x00\x00")
+    }
+    encode_rgba(img.w, img.h, img.rgba)
+}
+
+/// Build a valid filter-0 RGBA8 PNG for dimensions already in range.
+priv fn encode_rgba(w: u64, h: u64, rgba: [u8]) -> Vec<u8> {
+    let row_bytes = w * 4
+    let raw = Vec.with_capacity<u8>(h * (row_bytes + 1))
+    for y in 0..h {
+        raw.push(0)
+        let row_start = y * row_bytes
+        for i in 0..row_bytes {
+            let at = row_start + i
+            if at < rgba.len() {
+                raw.push(rgba[at])
+            } else {
+                raw.push(0)
+            }
+        }
+    }
+    let zdata = std.compress.deflate.deflate_zlib(raw)
+    let ihdr = Vec.with_capacity<u8>(13)
+    ihdr.push_u32_be(w.to_u32())
+    ihdr.push_u32_be(h.to_u32())
+    ihdr.push(8)
+    ihdr.push(6)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(0)
+    let out = Vec.with_capacity<u8>(8 + 25 + zdata.len() + 12)
+    out.push_bytes(SIGNATURE)
+    append_chunk(mut out, TAG_IHDR, ihdr)
+    append_chunk(mut out, TAG_IDAT, zdata)
+    append_chunk(mut out, TAG_IEND, b"")
+    out
+}
+
+/// Append one big-endian-framed PNG chunk: length, type tag, payload, and
+/// CRC-32 over tag+payload.
+priv fn append_chunk(mut out: Vec<u8>, tag: u32, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let tag_bytes: [u8; 4] = [
+        (tag >> 24).to_u8(),
+        (tag >> 16).to_u8(),
+        (tag >> 8).to_u8(),
+        tag.to_u8()
+    ]
+    out.push_bytes(tag_bytes)
+    out.push_bytes(data)
+    let crc = std.hash.crc32_from(std.hash.crc32(tag_bytes), data)
+    out.push_u32_be(crc)
+}
+
 /// Read one RGBA pixel; fails `OutOfBounds` when `(x, y)` is outside the image.
 pub fn Image.pixel(img: Image, x: u64, y: u64) -> [u8; 4] fails { Error } {
     if x >= img.w || y >= img.h {
