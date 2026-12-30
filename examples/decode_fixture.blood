@@ -2,8 +2,8 @@
 /// dimensions, checksums, one pixel, and the round-trip result.
 namespace png
 
-fn main() -> u8 {
-    provide { std.sys.Host } {
+fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    {
         let bytes = std.sys.Fs.read("tests/fixtures/browser-day.png") ?? {
             std.sys.Stdio.eprintln("cannot read tests/fixtures/browser-day.png")
             return 1
